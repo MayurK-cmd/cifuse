@@ -25,4 +25,6 @@ test('ImportError without a module name is not claimed as a missing module',()=>
 test('prose quoting the Python phrases is not a failure',()=>{const r=scan(`The docs explain that a "No module named" message means the dependency
 was not installed, and that ModuleNotFoundError is raised by Python.
 FAQ: What does "No module named requests" mean? It means ModuleNotFoundError.`);assert.equal(r.summary.groups,0);});
+test('unquoted prose mentioning No module named is not a failure',()=>{assert.equal(scan('The tutorial says No module named requests can be confusing.').summary.groups,0);});
+test('bare line-start No module named still matches',()=>{assert.equal(scan("No module named 'django'").findings[0].rule,'missing-module');});
 test('successful Python run produces no findings',()=>{assert.equal(scan('python -m pytest\nAll dependencies imported\nOK').summary.groups,0);});

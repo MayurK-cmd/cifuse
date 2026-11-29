@@ -19,4 +19,4 @@ Rules are evaluated in this order. Add a sanitized positive fixture, a negative 
 
 ## missing-module coverage
 
-Python variants covered: `ModuleNotFoundError: No module named '…'` at the start of a line or after sentence punctuation, and `ImportError: No module named …`. Variants that are intentionally **not** matched: `ImportError: cannot import name 'X' from 'Y'` (a broken attribute, not a missing module), quoted mentions of these phrases in ordinary explanatory prose, and tracebacks where the exception line is not at a line boundary. These unsupported variants stay unclaimed rather than guessed.
+Python variants covered: `ModuleNotFoundError: No module named '…'` and a bare `No module named …` at line start, plus `ImportError: No module named …` (any `…Error: No module named …` prefix). Variants that are intentionally **not** matched: `ImportError: cannot import name 'X' from 'Y'` (a broken attribute, not a missing module), and mentions of these phrases in ordinary explanatory prose, quoted or not, since only an exception prefix or line start counts. These unsupported variants stay unclaimed rather than guessed.
