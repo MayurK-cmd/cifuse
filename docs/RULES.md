@@ -19,4 +19,4 @@ Rules are evaluated in this order. Add a sanitized positive fixture, a negative 
 
 ## missing-module coverage
 
-Python variants covered: `ModuleNotFoundError: No module named '…'` and a bare `No module named …` at line start, plus `ImportError: No module named …` (any `…Error: No module named …` prefix). Variants that are intentionally **not** matched: `ImportError: cannot import name 'X' from 'Y'` (a broken attribute, not a missing module), and mentions of these phrases in ordinary explanatory prose, quoted or not, since only an exception prefix or line start counts. These unsupported variants stay unclaimed rather than guessed.
+The Python forms must start the log line after timestamp and whitespace cleanup. They include `ModuleNotFoundError: …`, a bare `No module named …`, and `ImportError: No module named …` or another `…Error: No module named …` exception. Qualified names such as `builtins.ModuleNotFoundError` are supported. The rule skips exception text embedded in prose and `ImportError: cannot import name 'X' from 'Y'`.
