@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {analyze,redact,markdown,MAX_BYTES} from '../src/engine.js';
 import {rules} from '../src/rules.js';
-const scan=(text,options)=>analyze(Array.isArray(text)?text:[{name:'build.log',text}],options);
+const scan=(text,options)=>analyze([{name:'build.log',text}],options);
 test('deduplicates timestamps and preserves exact source lines',()=>{const r=scan('2026-01-01T10:00:00Z Error: connect ECONNREFUSED host:5432\n2026-01-01T10:01:00Z Error: connect ECONNREFUSED host:5432');assert.equal(r.findings.length,1);assert.equal(r.findings[0].count,2);assert.deepEqual(r.findings[0].locations.map(l=>l.line),[1,2]);assert.equal(r.findings[0].rule,'network-failure');});
 test('baseline classifies new, existing and resolved signatures',()=>{const before=scan('Error: connect ECONNREFUSED host\nENOSPC');const after=scan('Error: connect ECONNREFUSED host\nModuleNotFoundError: absent',{baseline:before});assert.equal(after.summary.new,1);assert.equal(after.summary.resolved,1);assert.equal(after.findings[0].status,'existing');});
 test('does not merge different modules',()=>{assert.equal(scan("Cannot find module 'a'\nCannot find module 'b'").summary.groups,2);});
@@ -12,9 +12,102 @@ test('supports Portuguese report and hints',()=>{const r=scan('ENOSPC',{lang:'pt
 test('rejects malformed and oversized input',()=>{assert.throws(()=>analyze([{name:'a',text:'x'.repeat(MAX_BYTES+1)}]),RangeError);assert.throws(()=>analyze([{name:'a'}]),TypeError);assert.throws(()=>analyze(Array.from({length:101},()=>({name:'a',text:''}))),RangeError);assert.throws(()=>scan('ENOSPC',{baseline:{schemaVersion:1,findings:[{}]}}),TypeError);});
 test('empty or normal logs are not failures',()=>{assert.equal(scan('All tests passed\n0 errors').summary.groups,0);assert.equal(analyze([]).summary.groups,0);});
 test('strips ANSI control sequences',()=>{assert.equal(redact('\u001b[31mError:\u001b[0m bad'),'Error: bad');});
-test('Markdown escapes untrusted HTML and links',()=>{const md=markdown(scan('Error: <img src=x onerror=alert(1)> [click](https://x)'));assert.ok(!md.includes('<img'));assert.ok(!md.includes('[click](https://x)'));});
-const samples={'dependency-conflict':'npm ERR! ERESOLVE unable to resolve dependency tree','lockfile-drift':'ERR_PNPM_OUTDATED_LOCKFILE','missing-module':"Cannot find module 'foo'",'type-error':'src/a.ts(1,2): error TS2322: broken','test-failure':'AssertionError: expected true','permission-denied':'EACCES: access denied','network-failure':'ENOTFOUND registry.example','disk-full':'No space left on device','memory-limit':'JavaScript heap out of memory','command-missing':'tool: command not found','timeout':'TimeoutError: wait failed','generic-error':'fatal: unknown problem','maven-compilation':'[ERROR] BUILD FAILURE'};
+test('Markdown escapes untrusted HTML and links',()=>{const md=markdown(scan('Error: <img src=x onerror=alert(1)> [click](https://x)'));assert.ok(!md.includes('<img'));assert.ok(!md.includes('[click]('));});
+
+test('groups diagnostics by explicit code and then by source file without merging signatures', () => {
+  const report = analyze([
+    {name: 'typecheck.log', text: [
+      'src/a.ts(3,2): error TS2322: expected a string',
+      'src/a.ts(4,2): error TS2322: expected a string',
+      'src/b.ts(5,2): error TS2322: expected a number',
+      'src/b.ts(7,2): error TS2307: Cannot find module "./dep"'
+    ].join('\n')},
+    {name: 'other.log', text: 'C:\\checkout\\src\\c.ts:8:2 - error TS2322: expected a URL'}
+  ]);
+
+  assert.equal(report.summary.groups, 4);
+  assert.deepEqual(report.errorGroups.map(group => [group.code, group.count]), [['TS2322', 4], ['TS2307', 1]]);
+  assert.deepEqual(report.errorGroups[0].files.map(file => [file.kind, file.path, file.count]), [
+    ['source', 'src/a.ts', 2], ['source', 'src/b.ts', 1], ['source', 'C:/checkout/src/c.ts', 1]
+  ]);
+  assert.equal(report.findings.at(-2).rule, 'missing-module');
+  assert.deepEqual(report.errorGroups[0].files[0].findings[0].locationIndexes, [0, 1]);
+  const md = markdown(report);
+  assert.equal(md.match(/^## TS2322 · /gm).length, 1);
+  assert.match(md, /### Source file: src\/a\.ts \(2\)[\s\S]*### Source file: src\/b\.ts \(1\)[\s\S]*## TS2307 · /);
+});
+
+test('falls back to the input log when the finding has no source file', () => {
+  const report = analyze([
+    {name: 'first.log', text: 'Error: connect ECONNREFUSED 127.0.0.1:5432\nnpm ERR! code ETARGET\nfatal: failed'},
+    {name: 'second.log', text: 'Error: connect ECONNREFUSED 127.0.0.1:5432\nfatal: other failure'}
+  ]);
+  assert.deepEqual(report.errorGroups.map(group => [group.code, group.rule, group.count]), [
+    ['ECONNREFUSED', 'network-failure', 2], ['ETARGET', 'generic-error', 1], [null, 'generic-error', 2]
+  ]);
+  assert.deepEqual(report.errorGroups[0].files.map(file => [file.kind, file.path]), [['log', 'first.log'], ['log', 'second.log']]);
+  assert.equal(analyze([{name: 'ok.log', text: 'npm info code OK'}]).summary.groups, 0);
+});
+
+test('uses an explicit Rust source span or test file and keeps the original log line', () => {
+  const report = scan('error[E0308]: mismatched types\n  --> src/lib.rs:4:9\nFAIL tests/app.test.ts\nAssertionError: false');
+  assert.deepEqual(report.errorGroups.map(group => group.files.map(file => [file.kind, file.path])), [
+    [['source', 'src/lib.rs']], [['source', 'tests/app.test.ts'], ['log', 'build.log']]
+  ]);
+  assert.equal(report.errorGroups[0].files[0].findings[0].firstLocation.line, 1);
+});
+
+test('counts all files after the context limit and still retains a log location for each', () => {
+  const report = analyze([
+    {name: 'many.log', text: Array(12).fill('ENOSPC').join('\n')},
+    {name: 'later.log', text: 'continuing\nENOSPC'}
+  ]);
+  assert.equal(report.findings[0].locations.length, 10);
+  assert.deepEqual(report.errorGroups[0].files.map(file => [file.path, file.count]), [['many.log', 12], ['later.log', 1]]);
+  assert.deepEqual(report.errorGroups[0].files[1].findings[0].firstLocation, {file: 'later.log', line: 2});
+  assert.match(markdown(report), /- later\.log:2$/m);
+});
+
+test('accepts v1 baselines that only have flat signatures', () => {
+  const previous = scan('ENOSPC');
+  const baseline = {schemaVersion: 1, findings: previous.findings.map(({signature}) => ({signature}))};
+  const report = scan('ENOSPC\nError: connect ECONNREFUSED service', {baseline});
+  assert.equal(report.summary.new, 1);
+  assert.equal(report.findings[0].status, 'existing');
+  assert.equal(report.errorGroups.length, 2);
+});
+
+test('recognizes Maven compiler evidence and preserves the log location', () => {
+  const log = [
+    '[ERROR] COMPILATION ERROR :',
+    '[ERROR] src/main/java/Example.java:[3,5] cannot find symbol',
+    '[INFO] BUILD FAILURE',
+    '[ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin:3.11.0:compile (default-compile) on project demo: Compilation failure'
+  ].join('\n');
+  const report = scan(log);
+  assert.deepEqual(report.findings.map(finding => finding.rule), ['maven-compilation', 'maven-compilation']);
+  assert.deepEqual(report.findings.map(finding => finding.locations[0].line), [1, 4]);
+  assert.match(report.findings[0].hint, /Inspect the compiler messages/);
+});
+
+test('includes a Portuguese hint for a failed Maven testCompile goal', () => {
+  const report = scan(
+    '[ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin:3.11.0:testCompile (default-testCompile) on project demo: Compilation failure',
+    {lang:'pt-BR'}
+  );
+  assert.equal(report.findings[0].rule, 'maven-compilation');
+  assert.equal(report.findings[0].title, 'Falha de compilação Maven');
+  assert.match(report.findings[0].hint, /mensagens do compilador/);
+});
+
+test('does not report Maven compilation for test failures, generic failures, or successful builds', () => {
+  const testFailure = scan('[ERROR] There are test failures.\n[INFO] BUILD FAILURE');
+  const otherFailure = scan('[ERROR] BUILD FAILURE\n[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.2.5:test (default-test) on project demo: There are test failures.');
+  const success = scan('[INFO] Compiling 2 source files to target/classes\n[INFO] BUILD SUCCESS');
+  assert.equal(testFailure.summary.groups, 0);
+  assert.deepEqual(otherFailure.findings.map(finding => finding.rule), ['test-failure']);
+  assert.equal(success.summary.groups, 0);
+});
+
+const samples={'dependency-conflict':'npm ERR! ERESOLVE unable to resolve dependency tree','lockfile-drift':'ERR_PNPM_OUTDATED_LOCKFILE','missing-module':"Cannot find module 'foo'",'type-error':'src/a.ts(1,2): error TS2322: broken','maven-compilation':'[ERROR] COMPILATION ERROR :','test-failure':'AssertionError: expected true','permission-denied':'EACCES: access denied','network-failure':'ENOTFOUND registry.example','disk-full':'No space left on device','memory-limit':'JavaScript heap out of memory','command-missing':'tool: command not found','timeout':'TimeoutError: wait failed','generic-error':'fatal: unknown problem'};
 for(const rule of rules)test(`recognizes ${rule.id}`,()=>assert.equal(scan(samples[rule.id]).findings[0].rule,rule.id));
-  test('recognizes Maven compilation failures',()=>assert.equal(scan('[ERROR] BUILD FAILURE').findings[0].rule,'maven-compilation'));
-  test('does not treat all [ERROR] as Maven',()=>assert.equal(analyze([{name:'build.log',text:'[DEBUG] Starting Maven...'}]).summary.groups,0));
-  test('Maven info levels are not failures',()=>assert.equal(scan('[INFO] Compiling 2 source files to target/classes\nBUILD SUCCESS').summary.groups,0));
